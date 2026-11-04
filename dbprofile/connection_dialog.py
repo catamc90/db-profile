@@ -5,7 +5,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from . import db
+from . import db, icons
 from .config import ConnectionConfig
 
 SSL_MODES = [
@@ -41,6 +41,24 @@ class _FileField(QWidget):
         return self.edit.text().strip()
 
 
+def _password_field(text, placeholder=""):
+    """A password line edit with an eye button at its end that shows or hides the password."""
+    edit = QLineEdit(text)
+    edit.setEchoMode(QLineEdit.EchoMode.Password)
+    edit.setPlaceholderText(placeholder)
+    toggle = edit.addAction(icons.icon("eye"), QLineEdit.ActionPosition.TrailingPosition)
+    toggle.setToolTip("Show password")
+
+    def flip():
+        hidden = edit.echoMode() == QLineEdit.EchoMode.Password
+        edit.setEchoMode(QLineEdit.EchoMode.Normal if hidden else QLineEdit.EchoMode.Password)
+        toggle.setIcon(icons.icon("eye_off" if hidden else "eye"))
+        toggle.setToolTip("Hide password" if hidden else "Show password")
+    toggle.triggered.connect(flip)
+    edit.reveal_action = toggle  # for tests and keyboard users
+    return edit
+
+
 def _form_page():
     page = QWidget()
     form = QFormLayout(page)
@@ -65,8 +83,7 @@ class ConnectionDialog(QDialog):
         self.port.setRange(1, 65535)
         self.port.setValue(int(c.port))
         self.user = QLineEdit(c.user)
-        self.password = QLineEdit(c.password)
-        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password = _password_field(c.password)
         self.save_password = QCheckBox("Save password")
         self.save_password.setChecked(c.save_password)
         self.database = QLineEdit(c.database)
@@ -126,13 +143,10 @@ class ConnectionDialog(QDialog):
         self.ssh_auth.addItem("Password", "password")
         self.ssh_auth.addItem("Public Key", "key")
         self.ssh_auth.setCurrentIndex(max(0, self.ssh_auth.findData(c.ssh_auth)))
-        self.ssh_password = QLineEdit(c.ssh_password)
-        self.ssh_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ssh_password = _password_field(c.ssh_password)
         self.ssh_key_file = _FileField(c.ssh_key_file, "Private Key", "All files (*)",
                                        "empty: SSH agent and ~/.ssh keys")
-        self.ssh_passphrase = QLineEdit(c.ssh_passphrase)
-        self.ssh_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ssh_passphrase.setPlaceholderText("if the key is encrypted")
+        self.ssh_passphrase = _password_field(c.ssh_passphrase, "if the key is encrypted")
         self.ssh_save_password = QCheckBox("Save password")
         self.ssh_save_password.setChecked(c.ssh_save_password)
         form.addRow("", self.ssh_enabled)

@@ -178,6 +178,24 @@ def tools(p):
     p.drawPath(path)
 
 
+def eye(p, crossed=False):
+    """Show password: an open eye; crossed out for hide password."""
+    outline = QPainterPath()
+    outline.moveTo(1.5, 8)
+    outline.quadTo(8, 1.2, 14.5, 8)
+    outline.quadTo(8, 14.8, 1.5, 8)
+    p.setPen(_pen(DARK, 1.3))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(outline)
+    _fill(p, DARK)
+    p.drawEllipse(QPointF(8, 8), 2.2, 2.2)
+    if crossed:
+        p.setPen(_pen(WHITE, 3))
+        p.drawLine(QPointF(3, 13), QPointF(13, 3))
+        p.setPen(_pen(DARK, 1.3))
+        p.drawLine(QPointF(3, 13), QPointF(13, 3))
+
+
 def drop_query(p):
     query(p)
     _badge(p, RED, "x")
@@ -484,6 +502,7 @@ _VARIANTS = {
     "connection_closed": lambda p: connection(p, active=False),
     "database_closed": lambda p: database(p, open_=False),
     "import": import_,
+    "eye_off": lambda p: eye(p, crossed=True),
 }
 
 

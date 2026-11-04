@@ -1,3 +1,6 @@
+import dataclasses
+import uuid
+
 from PyQt6.QtCore import QSettings, QSize, Qt
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
@@ -189,6 +192,7 @@ class MainWindow(QMainWindow):
                 menu.addAction("Refresh", lambda: self.refresh(item))
                 menu.addSeparator()
                 menu.addAction("Edit Connection…", lambda: self.edit_connection(item))
+                menu.addAction("Duplicate Connection", lambda: self.duplicate_connection(item))
                 menu.addAction(icons.icon("export"), "Export Connection…",
                                lambda: self.export_connections(self._cfg(item)[0].id))
                 menu.addAction("Delete Connection", lambda: self.delete_connection(item))
@@ -262,13 +266,16 @@ class MainWindow(QMainWindow):
         for cfg in self.connections:
             self._add_connection_item(cfg)
 
-    def _add_connection_item(self, cfg):
+    def _add_connection_item(self, cfg, index=None):
         item = QTreeWidgetItem([cfg.name])
         item.setIcon(0, self.icons["connection_closed"])
         item.setToolTip(0, cfg.address())
         item.setData(0, ROLE, {"kind": CONNECTION, "id": cfg.id})
         self._add_placeholder(item)
-        self.tree.addTopLevelItem(item)
+        if index is None:
+            self.tree.addTopLevelItem(item)
+        else:
+            self.tree.insertTopLevelItem(index, item)
         return item
 
     @staticmethod
@@ -683,6 +690,21 @@ class MainWindow(QMainWindow):
             self.connections.append(cfg)
             save_connections(self.connections)
             self.tree.setCurrentItem(self._add_connection_item(cfg))
+
+    def duplicate_connection(self, item):
+        """Copy a connection's settings (passwords, SSH and SSL included) into a new one right below it."""
+        cfg, top = self._cfg(item)
+        names = {c.name.lower() for c in self.connections}
+        name, n = f"{cfg.name} (copy)", 2
+        while name.lower() in names:
+            name, n = f"{cfg.name} (copy {n})", n + 1
+        copy = dataclasses.replace(cfg, name=name, id=uuid.uuid4().hex)  # a new id: saved queries are not shared
+        self.connections.insert(self.connections.index(cfg) + 1, copy)
+        save_connections(self.connections)
+        new_item = self._add_connection_item(copy, self.tree.indexOfTopLevelItem(top) + 1)
+        self.tree.setCurrentItem(new_item)
+        self._status(f"Duplicated {cfg.name} as {name}")
+        return copy
 
     def edit_connection(self, item):
         cfg, top = self._cfg(item)
