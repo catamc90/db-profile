@@ -67,6 +67,37 @@ class ResultSet:
     elapsed: float
     truncated: bool = False
     types: list[str] | None = None  # base type of each column, e.g. "int", "varchar", "set"
+    # (database, table, each column's name in that table or None) when every table column of the result
+    # comes from one table, so the rows can be edited; see result_source.
+    source: tuple[str, str, list[str | None]] | None = None
+    primary_key: list[str] | None = None  # the source table's primary key, filled in by the caller
+
+
+SELECT_RE = re.compile(r"^\s*\(?\s*SELECT\b", re.IGNORECASE)
+UNION_RE = re.compile(r"\b(UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
+
+
+def result_source(statement, fields):
+    """(database, table, column names) for a SELECT whose table columns all come from one table, else None.
+
+    Computed columns (expressions, aggregates) have no table; they are None in the names and stay read only.
+    A column selected twice is only editable the first time, so two cells never hold one value.
+    """
+    if not SELECT_RE.match(statement) or UNION_RE.search(statement):
+        return None
+    tables = {(f.db, f.org_table) for f in fields if f.org_table}
+    if len(tables) != 1:
+        return None
+    database, table = tables.pop()
+    database = database.decode("utf-8", "replace") if isinstance(database, bytes) else database
+    if not database:
+        return None
+    names, seen = [], set()
+    for f in fields:
+        name = f.org_name if f.org_table and f.org_name and f.org_name not in seen else None
+        seen.add(name)
+        names.append(name)
+    return database, table, names
 
 
 # MySQL protocol type codes -> type names, as shown under the column names in result grids
@@ -194,8 +225,10 @@ def _read_result(cur, statement, start, max_rows) -> ResultSet:
     if cur.description:
         columns = [d[0] for d in cur.description]
         fields = getattr(getattr(cur, "_result", None), "fields", None) or []
+        source = None
         if len(fields) == len(columns):
             types = [column_type(f) for f in fields]
+            source = result_source(statement, fields)
         rows = list(cur.fetchmany(max_rows))
         truncated = cur.fetchone() is not None
         # Drain any remaining rows so the connection stays usable.
@@ -203,9 +236,9 @@ def _read_result(cur, statement, start, max_rows) -> ResultSet:
             pass
         rowcount = len(rows)
     else:
-        columns, rows, truncated = None, [], False
+        columns, rows, truncated, source = None, [], False, None
         rowcount = cur.rowcount
-    return ResultSet(statement, columns, rows, rowcount, time.perf_counter() - start, truncated, types)
+    return ResultSet(statement, columns, rows, rowcount, time.perf_counter() - start, truncated, types, source)
 
 
 def execute(conn, statement: str, args=None, max_rows: int = MAX_FETCH_ROWS) -> ResultSet:

@@ -4,12 +4,13 @@ import html
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QSplitter, QTabWidget, QTextEdit, QToolBar, QVBoxLayout, QWidget,
+    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QSplitter, QTabWidget, QTextEdit, QToolBar,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import db, icons, saved_queries, sql_format
 from .config import ConnectionConfig
-from .result_view import ResultModel, ResultView
+from .result_view import EditableResultModel, ResultModel, ResultView
 from .worker import run_async
 
 
@@ -94,11 +95,25 @@ class QueryTab(QWidget):
         self.messages.document().setDocumentMargin(8)
         self.results.addTab(self.messages, "Message")
         self.results.currentChanged.connect(self._update_result_info)
-        # Bottom bar: the shown result's query time, record count and current record.
+        self.results.currentChanged.connect(lambda: self._update_edit_actions())
+        # Bottom bar: record buttons for editing the shown result, then its query time,
+        # record count and current record.
         bottom = QFrame()
         bottom.setObjectName("bottomBar")
         bar = QHBoxLayout(bottom)
-        bar.setContentsMargins(8, 3, 8, 3)
+        bar.setContentsMargins(4, 2, 8, 2)
+        bar.setSpacing(1)
+        self.a_add = self._action("add", "Add Row", self.add_row, "Add record")
+        self.a_delete = self._action("remove", "Delete Row", self.delete_rows, "Delete record")
+        self.a_apply = self._action("apply", "Apply Changes", self.apply_changes, "Apply changes to the table")
+        self.a_discard = self._action("discard", "Discard Changes", self.discard_changes, "Discard changes")
+        self.a_null = self._action("set_null", "Set NULL", self.set_null)
+        for a in (self.a_add, self.a_delete, self.a_apply, self.a_discard):
+            b = QToolButton()
+            b.setDefaultAction(a)
+            b.setAutoRaise(True)
+            b.setIconSize(QSize(16, 16))
+            bar.addWidget(b)
         bar.addStretch(1)
         self.result_info = QLabel()
         self.result_info.setObjectName("muted")
@@ -116,6 +131,7 @@ class QueryTab(QWidget):
         layout.addWidget(toolbar)
         layout.addWidget(splitter, 1)
         layout.addWidget(bottom)
+        self._update_edit_actions()
 
         self._set_busy(True)
         run_async(self._open, database, on_done=self._opened, on_error=self._failed)
@@ -156,12 +172,31 @@ class QueryTab(QWidget):
         if self.conn is None:
             self._log("Not connected.", "#c62828")
             return
+        if self.has_unsaved_changes() and QMessageBox.question(
+                self, "Unsaved changes", "The results have unsaved changes. Discard them and run the query?") \
+                != QMessageBox.StandardButton.Yes:
+            return
         while self.results.count() > 1:
             self.results.removeTab(1)
         self.messages.clear()
         self._set_busy(True)
         self.status("Running…")
-        run_async(db.run_script, self.conn, sql, on_done=self._show_results, on_error=self._failed)
+        run_async(self._run_script, sql, on_done=self._show_results, on_error=self._failed)
+
+    def _run_script(self, sql):
+        """Run the script, then look up the primary key of each result's table, to allow editing its rows."""
+        results = db.run_script(self.conn, sql)
+        keys = {}
+        for rs in results:
+            if isinstance(rs, db.ResultSet) and rs.source:
+                table = rs.source[:2]
+                if table not in keys:
+                    try:
+                        keys[table] = db.primary_key(self.conn, *table)
+                    except Exception:  # noqa: BLE001 - without a key the result is just read only
+                        keys[table] = []
+                rs.primary_key = keys[table]
+        return results
 
     def stop(self):
         if not self.busy or self.conn is None:
@@ -190,9 +225,7 @@ class QueryTab(QWidget):
             total += rs.elapsed
             if rs.columns is not None:
                 grids += 1
-                view = ResultView()
-                view.setModel(ResultModel(rs.columns, rs.rows, view, rs.types))
-                view.fit_columns()
+                view = self._result_view(rs)
                 view.query_info = (rs.elapsed, rs.rowcount, rs.truncated)
                 view.selectionModel().currentChanged.connect(self._update_result_info)
                 view.selectionModel().selectionChanged.connect(self._update_result_info)
@@ -200,7 +233,10 @@ class QueryTab(QWidget):
                 ms = rs.elapsed * 1000
                 took = f"{ms:.0f} ms" if ms < 1000 else f"{ms / 1000:.2f} s"
                 index = self.results.addTab(view, f"Result {grids}")
-                self.results.setTabToolTip(index, f"{count} row(s) returned in {ms:.1f} ms")
+                tip = f"{count} row(s) returned in {ms:.1f} ms"
+                if view.edit_target:
+                    tip += f"\nEditable: changes are saved to {view.edit_target[3]}"
+                self.results.setTabToolTip(index, tip)
                 note = f"{rs.rowcount} row(s) returned"
                 if rs.truncated:
                     note += f" (limited to first {db.MAX_FETCH_ROWS})"
@@ -212,6 +248,138 @@ class QueryTab(QWidget):
         self.status(f"{len(results)} statement(s) executed in {total * 1000:.1f} ms")
         # The script may have switched databases with USE.
         run_async(db.current_database, self.conn, on_done=self._sync_db_combo)
+
+    def _result_view(self, rs):
+        """A grid for one result; editable when its rows come from one table and include the primary key."""
+        view = ResultView()
+        view.edit_target = None
+        names, key = (rs.source[2] if rs.source else None), rs.primary_key
+        if names and key and all(k in names for k in key):
+            database, table = rs.source[:2]
+            model = EditableResultModel(view)
+            model.set_data(rs.columns, rs.rows, rs.types)
+            model.editable = True
+            model.read_only_columns = {i for i, n in enumerate(names) if n is None}
+            view.edit_target = (f"{db.quote_ident(database)}.{db.quote_ident(table)}", key, names,
+                                f"{database}.{table}")
+            for signal in (model.dataChanged, model.layoutChanged, model.rowsInserted, model.rowsRemoved,
+                           model.modelReset):
+                signal.connect(self._update_edit_actions)
+            view.extra_actions += [self.a_null, self.a_add, self.a_delete]
+        else:
+            model = ResultModel(rs.columns, rs.rows, view, rs.types)
+        view.setModel(model)
+        view.fit_columns()
+        return view
+
+    def _edit_view(self):
+        """The shown result grid if it can be edited, else None."""
+        view = self.results.currentWidget()
+        return view if isinstance(view, ResultView) and getattr(view, "edit_target", None) else None
+
+    def _update_edit_actions(self, *_):
+        view = self._edit_view()
+        editable = view is not None and not self.busy
+        changes = editable and view.model().has_changes()
+        for a in (self.a_add, self.a_delete, self.a_null):
+            a.setEnabled(editable)
+        self.a_apply.setEnabled(changes)
+        self.a_discard.setEnabled(changes)
+        tab = self.results.currentIndex()
+        if tab > 0:
+            title = self.results.tabText(tab).rstrip(" *")
+            self.results.setTabText(tab, title + (" *" if changes else ""))
+
+    def has_unsaved_changes(self):
+        return any(isinstance(w, ResultView) and getattr(w, "edit_target", None) and w.model().has_changes()
+                   for w in (self.results.widget(i) for i in range(1, self.results.count())))
+
+    def add_row(self):
+        view = self._edit_view()
+        if view:
+            row = view.model().add_row()
+            view.scrollToBottom()
+            view.setCurrentIndex(view.model().index(row, 0))
+            view.setFocus()
+
+    def delete_rows(self):
+        view = self._edit_view()
+        if view:
+            view.model().toggle_delete(sorted({i.row() for i in view.selectedIndexes()}))
+
+    def set_null(self):
+        view = self._edit_view()
+        if view:
+            for idx in view.selectedIndexes():
+                if view.model().flags(idx) & Qt.ItemFlag.ItemIsEditable:
+                    view.model().set_cell(idx.row(), idx.column(), None)
+
+    def discard_changes(self):
+        view = self._edit_view()
+        if not view:
+            return
+        model = view.model()
+        model.remove_new_rows(sorted(model.new_rows))
+        model.beginResetModel()
+        model.rows = [list(r) for r in model.original]
+        model.reset_changes()
+        model.endResetModel()
+
+    def apply_changes(self):
+        view = self._edit_view()
+        if not view or self.busy or not view.model().has_changes():
+            return
+        view.setFocus()  # commit an open cell editor
+        model = view.model()
+        table, key, names, label = view.edit_target
+        try:
+            statements = model.change_statements(table, key, names)
+        except ValueError as e:
+            QMessageBox.warning(self, "Cannot save", str(e))
+            return
+        conn = self.conn
+
+        def apply():
+            conn.ping(reconnect=True)
+            conn.begin()
+            new_ids = {}
+            try:
+                for sql, args, new_row in statements:
+                    with conn.cursor() as cur:
+                        cur.execute(sql, args)
+                        if new_row is not None and cur.lastrowid:
+                            new_ids[new_row] = cur.lastrowid
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            return len(statements), new_ids
+
+        def done(result):
+            count, new_ids = result
+            self._set_busy(False)
+            # Show the AUTO_INCREMENT value the server gave each new row.
+            if len(key) == 1:
+                k = names.index(key[0])
+                for r, new_id in new_ids.items():
+                    if model.rows[r][k] is None:
+                        model.rows[r][k] = new_id
+            model.commit_changes()
+            self._update_edit_actions()
+            self.status(f"{count} change(s) saved to {label}")
+
+        def failed(err):
+            self._set_busy(False)
+            QMessageBox.critical(self, "Save failed", f"No changes were saved.\n\n{err}")
+
+        self._set_busy(True)
+        run_async(apply, on_done=done, on_error=failed)
+
+    def _action(self, icon, text, slot, tip=None):
+        a = QAction(icons.icon(icon), text, self)
+        a.setToolTip(tip or text)
+        a.triggered.connect(slot)
+        return a
 
     def _update_result_info(self, *_):
         view = self.results.currentWidget()
@@ -257,6 +425,8 @@ class QueryTab(QWidget):
         self.run_action.setEnabled(not busy)
         self.stop_action.setEnabled(busy and self.conn is not None)
         self.db_combo.setEnabled(not busy)
+        if hasattr(self, "a_apply"):
+            self._update_edit_actions()
 
     def _log(self, text, color=None):
         style = f' style="color:{color}"' if color else ""
@@ -326,6 +496,10 @@ class QueryTab(QWidget):
 
     def confirm_close(self):
         """Ask to save unsaved edits before the tab closes. Returns False to keep the tab open."""
+        if self.has_unsaved_changes() and QMessageBox.question(
+                self, "Unsaved changes", "The results have unsaved changes. Discard them?") \
+                != QMessageBox.StandardButton.Yes:
+            return False
         if not self.is_modified():
             return True
         what = f"the query “{self.query_name}”" if self.query_name else "this new query"

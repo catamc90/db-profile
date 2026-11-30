@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QTableView,
 )
 
-from . import theme
+from . import db, theme
 
 NULL_TEXT = "(NULL)"
 TYPE_ROLE = Qt.ItemDataRole.UserRole + 1  # headerData: the column's type name, e.g. "int"
@@ -120,6 +120,7 @@ class EditableResultModel(ResultModel):
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.editable = False
+        self.read_only_columns: set[int] = set()  # columns that can't be saved, e.g. computed ones
         self._strike = QFont()
         self._strike.setStrikeOut(True)
         self.reset_changes()
@@ -139,7 +140,8 @@ class EditableResultModel(ResultModel):
 
     def flags(self, index):
         f = super().flags(index)
-        if self.editable and index.isValid() and index.row() not in self.deleted_rows:
+        if self.editable and index.isValid() and index.row() not in self.deleted_rows \
+                and index.column() not in self.read_only_columns:
             if not isinstance(self.value(index.row(), index.column()), (bytes, bytearray)):
                 f |= Qt.ItemFlag.ItemIsEditable
         return f
@@ -188,6 +190,51 @@ class EditableResultModel(ResultModel):
                 self.changed.add((row, col))
         idx = self.index(row, col)
         self.dataChanged.emit(idx, idx)
+
+    def change_statements(self, table, key, names=None):
+        """The SQL that saves the edits: [(statement, args, new row index or None)], deletes first.
+
+        table is the quoted table name, key its primary key columns, and names each grid column's
+        name in the table (None for a column that isn't one); by default the grid's column names.
+        """
+        names = list(self.columns) if names is None else names
+        q = db.quote_ident
+        key_idx = [names.index(c) for c in key if c in names]
+
+        def where_key(row):
+            if not key or len(key_idx) != len(key):
+                raise ValueError("The table has no primary key (or it is not in the result), "
+                                 "so existing rows can't be changed from the grid.")
+            return " AND ".join(f"{q(names[i])} = %s" for i in key_idx), [self.original[row][i] for i in key_idx]
+
+        statements = []
+        for r in sorted(self.deleted_rows):
+            cond, args = where_key(r)
+            statements.append((f"DELETE FROM {table} WHERE {cond} LIMIT 1", args, None))
+        for r in sorted({r for r, _ in self.changed if r not in self.deleted_rows}):
+            cs = sorted(c for rr, c in self.changed if rr == r)
+            cond, args = where_key(r)
+            sets = ", ".join(f"{q(names[c])} = %s" for c in cs)
+            statements.append((f"UPDATE {table} SET {sets} WHERE {cond} LIMIT 1",
+                               [self.rows[r][c] for c in cs] + args, None))
+        for r in sorted(self.new_rows):
+            cs = [c for c in range(len(names)) if names[c] is not None and self.rows[r][c] is not None]
+            if not cs:
+                statements.append((f"INSERT INTO {table} () VALUES ()", [], r))
+                continue
+            cols = ", ".join(q(names[c]) for c in cs)
+            marks = ", ".join(["%s"] * len(cs))
+            statements.append((f"INSERT INTO {table} ({cols}) VALUES ({marks})", [self.rows[r][c] for c in cs], r))
+        return statements
+
+    def commit_changes(self):
+        """After a save: the grid's values become the saved ones, without reloading."""
+        for r in sorted(self.deleted_rows, reverse=True):
+            self.beginRemoveRows(QModelIndex(), r, r)
+            del self.rows[r]
+            self.endRemoveRows()
+        self.reset_changes()
+        self.layoutChanged.emit()
 
     def add_row(self):
         row = len(self.rows)

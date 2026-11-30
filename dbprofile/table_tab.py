@@ -707,38 +707,7 @@ class TableTab(QWidget):
         self.load_data()
 
     def _build_changes(self):
-        m = self.model
-        statements = []
-        cols = m.columns
-        pk_idx = [cols.index(c) for c in self.pk if c in cols]
-
-        def where_pk(row):
-            if not pk_idx or len(pk_idx) != len(self.pk):
-                raise ValueError("This table has no primary key (or it is not in the result), "
-                                 "so existing rows can't be updated from the grid.")
-            parts = [f"{q(cols[i])} = %s" for i in pk_idx]
-            return " AND ".join(parts), [m.original[row][i] for i in pk_idx]
-
-        for r in sorted(m.deleted_rows):
-            cond, args = where_pk(r)
-            statements.append((f"DELETE FROM {self.fqn} WHERE {cond} LIMIT 1", args))
-        changed_rows = sorted({r for r, _ in m.changed if r not in m.deleted_rows})
-        for r in changed_rows:
-            cs = sorted(c for rr, c in m.changed if rr == r)
-            cond, args = where_pk(r)
-            sets = ", ".join(f"{q(cols[c])} = %s" for c in cs)
-            statements.append((f"UPDATE {self.fqn} SET {sets} WHERE {cond} LIMIT 1",
-                               [m.rows[r][c] for c in cs] + args))
-        for r in sorted(m.new_rows):
-            cs = [c for c in range(len(cols)) if m.rows[r][c] is not None]
-            if not cs:
-                statements.append((f"INSERT INTO {self.fqn} () VALUES ()", []))
-                continue
-            names = ", ".join(q(cols[c]) for c in cs)
-            marks = ", ".join(["%s"] * len(cs))
-            statements.append((f"INSERT INTO {self.fqn} ({names}) VALUES ({marks})",
-                               [m.rows[r][c] for c in cs]))
-        return statements
+        return [(sql, args) for sql, args, _ in self.model.change_statements(self.fqn, self.pk)]
 
     def save(self):
         if self.busy or not self.model.has_changes():
