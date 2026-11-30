@@ -4,7 +4,7 @@ import html
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
-    QComboBox, QInputDialog, QLabel, QMessageBox, QSplitter, QTabWidget, QTextEdit, QToolBar, QVBoxLayout, QWidget,
+    QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QSplitter, QTabWidget, QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
 
 from . import db, icons, saved_queries, sql_format
@@ -93,6 +93,16 @@ class QueryTab(QWidget):
         self.messages.setReadOnly(True)
         self.messages.document().setDocumentMargin(8)
         self.results.addTab(self.messages, "Message")
+        self.results.currentChanged.connect(self._update_result_info)
+        # Bottom bar: the shown result's query time, record count and current record.
+        bottom = QFrame()
+        bottom.setObjectName("bottomBar")
+        bar = QHBoxLayout(bottom)
+        bar.setContentsMargins(8, 3, 8, 3)
+        bar.addStretch(1)
+        self.result_info = QLabel()
+        self.result_info.setObjectName("muted")
+        bar.addWidget(self.result_info)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setHandleWidth(1)
@@ -104,7 +114,8 @@ class QueryTab(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(toolbar)
-        layout.addWidget(splitter)
+        layout.addWidget(splitter, 1)
+        layout.addWidget(bottom)
 
         self._set_busy(True)
         run_async(self._open, database, on_done=self._opened, on_error=self._failed)
@@ -182,7 +193,14 @@ class QueryTab(QWidget):
                 view = ResultView()
                 view.setModel(ResultModel(rs.columns, rs.rows, view, rs.types))
                 view.fit_columns()
-                self.results.addTab(view, f"Result {grids}")
+                view.query_info = (rs.elapsed, rs.rowcount, rs.truncated)
+                view.selectionModel().currentChanged.connect(self._update_result_info)
+                view.selectionModel().selectionChanged.connect(self._update_result_info)
+                count = f"{rs.rowcount:,}" + ("+" if rs.truncated else "")
+                ms = rs.elapsed * 1000
+                took = f"{ms:.0f} ms" if ms < 1000 else f"{ms / 1000:.2f} s"
+                index = self.results.addTab(view, f"Result {grids}")
+                self.results.setTabToolTip(index, f"{count} row(s) returned in {ms:.1f} ms")
                 note = f"{rs.rowcount} row(s) returned"
                 if rs.truncated:
                     note += f" (limited to first {db.MAX_FETCH_ROWS})"
@@ -194,6 +212,29 @@ class QueryTab(QWidget):
         self.status(f"{len(results)} statement(s) executed in {total * 1000:.1f} ms")
         # The script may have switched databases with USE.
         run_async(db.current_database, self.conn, on_done=self._sync_db_combo)
+
+    def _update_result_info(self, *_):
+        view = self.results.currentWidget()
+        if not isinstance(view, ResultView) or not hasattr(view, "query_info"):
+            self.result_info.setText("")
+            return
+        elapsed, rowcount, truncated = view.query_info
+        ms = elapsed * 1000
+        took = f"{ms:.0f} ms" if ms < 1000 else f"{ms / 1000:.2f} s"
+        total = f"{rowcount:,}" + ("+" if truncated else "")
+        parts = [f"Query time: {took}", f"{total} record{'s' if rowcount != 1 else ''}"]
+        current = view.currentIndex()
+        if current.isValid():
+            record = f"Record {current.row() + 1:,} of {total}"
+            # From the selection ranges, not selectedIndexes(): Select All would build one index per cell.
+            rows = set()
+            for r in view.selectionModel().selection():
+                rows.update(range(r.top(), r.bottom() + 1))
+            selected = len(rows)
+            if selected > 1:
+                record += f" ({selected:,} selected)"
+            parts.append(record)
+        self.result_info.setText("   ·   ".join(parts))
 
     def _export_current(self):
         view = self.results.currentWidget()

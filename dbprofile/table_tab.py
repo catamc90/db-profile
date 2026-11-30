@@ -152,12 +152,16 @@ class TableTab(QWidget):
         self.filter_bar.hide()
 
         self.view = ResultView()
+        self.find_bar = self._build_find_bar()
         self.model = EditableResultModel(self.view)
         self.view.setModel(self.model)
         self.model.dataChanged.connect(self._update_actions)
         self.model.layoutChanged.connect(self._update_actions)
         self.model.rowsInserted.connect(self._update_actions)
         self.model.rowsRemoved.connect(self._update_actions)
+        for signal in (self.model.modelReset, self.model.dataChanged, self.model.layoutChanged,
+                       self.model.rowsInserted, self.model.rowsRemoved):
+            signal.connect(self._refresh_find)
 
         self.a_add = self._action("add", "Add Row", self.add_row, "Add record")
         self.a_delete = self._action("remove", "Delete Row", self.delete_rows, "Delete record")
@@ -248,6 +252,7 @@ class TableTab(QWidget):
         layout.setSpacing(0)
         layout.addWidget(toolbar)
         layout.addWidget(self.filter_bar)
+        layout.addWidget(self.find_bar)
         layout.addWidget(grid, 1)
         layout.addWidget(bottom)
         return page
@@ -263,6 +268,125 @@ class TableTab(QWidget):
         b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         b.setAutoRaise(True)
         return b
+
+    # find in page ------------------------------------------------------------
+    def _build_find_bar(self):
+        """Ctrl+F: highlight the cells of the current page that contain some text, and step through them."""
+        bar = QFrame()
+        bar.setObjectName("filterBar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(8, 4, 8, 4)
+        row.setSpacing(4)
+        row.addWidget(QLabel("Find"))
+        self.find_edit = QLineEdit()
+        self.find_edit.setPlaceholderText("Search in this page")
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.textChanged.connect(lambda: self._run_find(jump=True))
+        self.find_edit.returnPressed.connect(lambda: self._find_step(1))
+        row.addWidget(self.find_edit, 1)
+        self.find_count = QLabel()
+        self.find_count.setObjectName("muted")
+        self.find_count.setMinimumWidth(90)
+        row.addWidget(self.find_count)
+        for arrow, step, tip in ((Qt.ArrowType.UpArrow, -1, "Previous match (Shift+Enter)"),
+                                 (Qt.ArrowType.DownArrow, 1, "Next match (Enter)")):
+            b = QToolButton()
+            b.setArrowType(arrow)
+            b.setAutoRaise(True)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _, s=step: self._find_step(s))
+            row.addWidget(b)
+        close = QToolButton()
+        close.setText("✕")
+        close.setAutoRaise(True)
+        close.setToolTip("Close (Esc)")
+        close.clicked.connect(self._close_find)
+        row.addWidget(close)
+        bar.hide()
+
+        for keys, slot in (("Shift+Return", lambda: self._find_step(-1)), ("Shift+Enter", lambda: self._find_step(-1)),
+                           ("Escape", self._close_find)):
+            a = QAction(self.find_edit)
+            a.setShortcut(keys)
+            a.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+            a.triggered.connect(slot)
+            self.find_edit.addAction(a)
+        find = QAction("Find", self)
+        find.setShortcut("Ctrl+F")
+        find.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        find.triggered.connect(self._open_find)
+        self.addAction(find)
+        self._match_list = []
+        return bar
+
+    def _open_find(self):
+        if self.tabs.currentIndex() != 0:  # only the Data page has a grid to search
+            return
+        self.find_bar.show()
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
+        self._run_find()
+
+    def _close_find(self):
+        self.find_bar.hide()
+        self.view.matches = set()
+        self._match_list = []
+        self.view.viewport().update()
+        self.view.setFocus()
+
+    def _refresh_find(self, *_):
+        if self.find_bar.isVisible():
+            self._run_find()
+
+    def _run_find(self, jump=False):
+        """Find the cells of the loaded page whose shown text contains the search text (ignoring case)."""
+        needle = self.find_edit.text().casefold()
+        matches = []
+        if needle:
+            visible = [c for c in range(len(self.model.columns)) if not self.view.isColumnHidden(c)]
+            for r, values in enumerate(self.model.rows):
+                for c in visible:
+                    value = values[c]
+                    text = "NULL" if value is None else display_value(value)
+                    if needle in text.casefold():
+                        matches.append((r, c))
+        self._match_list = matches
+        self.view.matches = set(matches)
+        self.view.viewport().update()
+        if jump and matches:
+            self._find_step(0)
+        else:
+            self._update_find_count()
+
+    def _find_step(self, step):
+        """Move to the next (1) or previous (-1) match, or to the first match at or after the current cell (0)."""
+        if not self._match_list:
+            self._update_find_count()
+            return
+        cur = self.view.currentIndex()
+        here = (cur.row(), cur.column()) if cur.isValid() else (-1, -1)
+        if step < 0:
+            before = [m for m in self._match_list if m < here]
+            target = before[-1] if before else self._match_list[-1]
+        else:
+            after = [m for m in self._match_list if (m >= here if step == 0 else m > here)]
+            target = after[0] if after else self._match_list[0]
+        index = self.model.index(*target)
+        self.view.setCurrentIndex(index)
+        self.view.scrollTo(index)
+        self._update_find_count()
+
+    def _update_find_count(self):
+        n = len(self._match_list)
+        if not self.find_edit.text():
+            self.find_count.setText("")
+            return
+        cur = self.view.currentIndex()
+        here = (cur.row(), cur.column())
+        if n and here in self.view.matches:
+            self.find_count.setText(f"{self._match_list.index(here) + 1} of {n:,}")
+        else:
+            self.find_count.setText(f"{n:,} match{'es' if n != 1 else ''}" if n else "No matches")
 
     # cell editor ----------------------------------------------------------
     def _toggle_cell_editor(self, on):
@@ -337,6 +461,7 @@ class TableTab(QWidget):
     def _apply_hidden_columns(self):
         for i, name in enumerate(self.model.columns):
             self.view.setColumnHidden(i, name in self.hidden_columns)
+        self._refresh_find()
 
     def _export(self):
         from .transfer_wizards import ExportWizard

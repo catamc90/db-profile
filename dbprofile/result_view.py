@@ -32,6 +32,7 @@ BINARY_TYPES = {"blob", "binary", "varbinary", "geometry"}
 NEW_ROW_COLOR = QColor(200, 255, 200, 90)
 DELETED_ROW_COLOR = QColor(255, 180, 180, 110)
 CHANGED_CELL_COLOR = QColor(255, 230, 150, 140)
+MATCH_COLOR = QColor("#ffe27a")  # cells matching the find bar's text
 
 
 def display_value(value) -> str:
@@ -376,6 +377,8 @@ class GridDelegate(QStyledItemDelegate):
             or (current.row() == row and current.column() == col)
         if selected:
             painter.fillRect(rect, SELECTED_CELL)
+        elif (row, col) in self.parent().matches:
+            painter.fillRect(rect, MATCH_COLOR)
         elif background is not None:
             painter.fillRect(rect, background)
         elif current.row() == row:
@@ -415,6 +418,7 @@ class ResultView(QTableView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._context_menu)
         self.extra_actions: list[QAction] = []
+        self.matches: set[tuple[int, int]] = set()  # (row, column) cells highlighted by a find bar
         copy = QAction("Copy", self)
         copy.setShortcut(QKeySequence.StandardKey.Copy)
         copy.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
