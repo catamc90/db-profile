@@ -1,6 +1,7 @@
 """Thin layer over PyMySQL: connecting, splitting and running SQL."""
 import os
 import re
+import socket
 import time
 from dataclasses import dataclass
 
@@ -9,6 +10,11 @@ import pymysql
 from .config import ConnectionConfig
 
 MAX_FETCH_ROWS = 10000
+
+# TCP keepalive for direct connections: probe after 60 s without traffic, then every 30 s, and give up
+# after 5 unanswered probes. A query that runs for hours sends nothing until it finishes; without this,
+# firewalls and NAT routers drop the idle connection long before Linux's default first probe (2 hours).
+KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_COUNT = 60, 30, 5
 
 
 def connect(cfg: ConnectionConfig, database: str | None = None):
@@ -30,11 +36,30 @@ class _Connection(pymysql.connections.Connection):
 
     def connect(self, sock=None):
         super().connect(sock)
+        _set_keepalive(self._sock)
         try:
             with self.cursor() as cur:
                 cur.execute("SET SESSION information_schema_stats_expiry = 0")
         except pymysql.MySQLError:
             pass
+
+
+def _set_keepalive(sock):
+    """Turn on frequent TCP keepalive probes for a TCP socket (not the local socket of an SSH tunnel)."""
+    try:
+        if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # TCP_KEEPIDLE on Linux, TCP_KEEPALIVE on macOS
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+        if idle is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, idle, KEEPALIVE_IDLE)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, KEEPALIVE_INTERVAL)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, KEEPALIVE_COUNT)
+    except OSError:
+        pass  # keepalive is a safeguard; the connection works without it
 
 
 def ssl_context(cfg: ConnectionConfig):

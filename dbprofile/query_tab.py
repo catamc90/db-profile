@@ -1,7 +1,8 @@
 """SQL editor tab: write a script, run it, see each statement's results, save it as a named query."""
 import html
+import time
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QSplitter, QTabWidget, QTextEdit, QToolBar,
@@ -23,7 +24,13 @@ class QueryTab(QWidget):
         self.cfg = cfg
         self.conn = None
         self.busy = False
+        self.closed = False
         self.status = status_callback
+        # While a query runs, the info bar shows how long it has been running.
+        self.run_started = None
+        self.run_timer = QTimer(self)
+        self.run_timer.setInterval(1000)
+        self.run_timer.timeout.connect(self._show_running_time)
         self.initial_database = database
         # A saved query belongs to one database; query_name is None until the query is saved.
         self.query_db = database if query_name else None
@@ -153,6 +160,8 @@ class QueryTab(QWidget):
         self.editor.setFocus()
 
     def _failed(self, err):
+        if self.closed:
+            return
         self._log(f"Error: {html.escape(str(err))}", "#c62828")
         self._set_busy(False)
 
@@ -181,7 +190,16 @@ class QueryTab(QWidget):
         self.messages.clear()
         self._set_busy(True)
         self.status("Running…")
+        self.run_started = time.monotonic()
+        self._show_running_time()
+        self.run_timer.start()
         run_async(self._run_script, sql, on_done=self._show_results, on_error=self._failed)
+
+    def _show_running_time(self):
+        seconds = int(time.monotonic() - self.run_started)
+        h, rest = divmod(seconds, 3600)
+        elapsed = f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60}:{rest % 60:02d}"
+        self.result_info.setText(f"Running… {elapsed}")
 
     def _run_script(self, sql):
         """Run the script, then look up the primary key of each result's table, to allow editing its rows."""
@@ -201,17 +219,19 @@ class QueryTab(QWidget):
     def stop(self):
         if not self.busy or self.conn is None:
             return
-        thread_id = self.conn.thread_id()
+        run_async(self._kill_query, self.conn.thread_id(), on_error=self._failed)
 
-        def kill():
-            c = db.connect(self.cfg)
-            try:
-                db.execute(c, f"KILL QUERY {int(thread_id)}")
-            finally:
-                c.close()
-        run_async(kill, on_error=self._failed)
+    def _kill_query(self, thread_id):
+        """Cancel the statement running on our connection, from a second connection."""
+        c = db.connect(self.cfg)
+        try:
+            db.execute(c, f"KILL QUERY {int(thread_id)}")
+        finally:
+            c.close()
 
     def _show_results(self, results):
+        if self.closed:
+            return
         self._set_busy(False)
         grids = 0
         total = 0.0
@@ -422,6 +442,9 @@ class QueryTab(QWidget):
 
     def _set_busy(self, busy):
         self.busy = busy
+        if not busy and self.run_timer.isActive():
+            self.run_timer.stop()
+            self.result_info.setText("")
         self.run_action.setEnabled(not busy)
         self.stop_action.setEnabled(busy and self.conn is not None)
         self.db_combo.setEnabled(not busy)
@@ -512,6 +535,15 @@ class QueryTab(QWidget):
         return answer == QMessageBox.StandardButton.Discard
 
     def close_connection(self):
+        self.closed = True
+        self.run_timer.stop()
+        if self.conn and self.busy:
+            # Closing the connection does not stop a running query: the server would keep running it,
+            # possibly for hours. Cancel it first; a short wait for the connection is acceptable here.
+            try:
+                self._kill_query(self.conn.thread_id())
+            except Exception:  # noqa: BLE001 - the connection is going away anyway
+                pass
         if self.conn:
             try:
                 self.conn.close()
