@@ -17,7 +17,24 @@ def connect(cfg: ConnectionConfig, database: str | None = None):
                    connect_timeout=10, ssl=ssl_context(cfg))
     if cfg.ssh_enabled:
         return _TunneledConnection(cfg, **options)
-    return pymysql.connect(**options)
+    return _Connection(**options)
+
+
+class _Connection(pymysql.connections.Connection):
+    """A PyMySQL connection that always sees fresh table statistics.
+
+    MySQL 8 caches information_schema.TABLES statistics (rows, sizes, update time) for 24 hours
+    by default, so Refresh would keep showing old values. Turn that cache off for the session,
+    on every (re)connect; servers without the variable (MySQL 5.7, MariaDB) just ignore it.
+    """
+
+    def connect(self, sock=None):
+        super().connect(sock)
+        try:
+            with self.cursor() as cur:
+                cur.execute("SET SESSION information_schema_stats_expiry = 0")
+        except pymysql.MySQLError:
+            pass
 
 
 def ssl_context(cfg: ConnectionConfig):
@@ -35,7 +52,7 @@ def ssl_context(cfg: ConnectionConfig):
     return ctx
 
 
-class _TunneledConnection(pymysql.connections.Connection):
+class _TunneledConnection(_Connection):
     """A MySQL connection whose socket goes through the connection's SSH tunnel.
 
     The host stays the real MySQL host, so SSL host name checks still verify the right name,

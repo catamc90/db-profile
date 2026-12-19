@@ -631,6 +631,11 @@ class MainWindow(QMainWindow):
         widget = self.tabs.currentWidget()
         if isinstance(widget, TableTab):
             widget.load_data()
+        elif widget is self.objects and self.objects.database:
+            item = self._db_item(self.objects.cfg, self.objects.database)
+            if item is not None:
+                self.refresh(item)
+            self.objects.reload()
         elif self.tree.currentItem():
             self.refresh(self.tree.currentItem())
 
