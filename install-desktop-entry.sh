@@ -29,6 +29,11 @@ Icon=dbprofile
 StartupWMClass=DB Profile
 Terminal=false
 Categories=Development;Database;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=$DIR/run.sh
 DESKTOP
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$DATA/applications" || true
 echo "Installed $DATA/applications/dbprofile.desktop"

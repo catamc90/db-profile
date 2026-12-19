@@ -1,7 +1,9 @@
 import dataclasses
+import os
+import sys
 import uuid
 
-from PyQt6.QtCore import QSettings, QSize, Qt
+from PyQt6.QtCore import QFileSystemWatcher, QProcess, QSettings, QSize, Qt, QTimer
 from PyQt6.QtGui import QAction, QGuiApplication, QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSplitter, QTabWidget, QTreeWidget,
@@ -9,7 +11,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import APP_NAME, APP_VERSION, db, icons, saved_queries, ssh_tunnel
-from .config import load_connections, save_connections
+from .config import CONFIG_DIR, CONNECTIONS_FILE, load_connections, save_connections, saved_form
 from .connection_dialog import ConnectionDialog
 from .connections_dialogs import ExportConnectionsDialog, ImportConnectionsDialog
 from .objects_tab import QUERY, ROUTINE, ObjectsTab
@@ -103,6 +105,14 @@ class MainWindow(QMainWindow):
         if settings.value("geometry"):
             self.restoreGeometry(settings.value("geometry"))
 
+        # Other windows of the app (separate processes) may change the saved connections: follow them,
+        # so this window shows their changes and does not overwrite them with a stale list when it saves.
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        self._watcher = QFileSystemWatcher([CONFIG_DIR], self)  # the folder: saving replaces the file
+        self._reload_timer = QTimer(self, singleShot=True, interval=200)
+        self._reload_timer.timeout.connect(self._reload_connections)
+        self._watcher.directoryChanged.connect(lambda _: self._reload_timer.start())
+
     # actions / menus ----------------------------------------------------
     def _build_actions(self):
         tb = self.addToolBar("Main")
@@ -147,6 +157,8 @@ class MainWindow(QMainWindow):
                 tb.addAction(a)
 
         menu = self.menuBar().addMenu("&File")
+        menu.addAction("New Window", QKeySequence("Ctrl+Shift+N"), self.new_window)
+        menu.addSeparator()
         menu.addAction(icons.icon("connection"), "New Connection…", self.new_connection)
         menu.addSeparator()
         menu.addAction(icons.icon("import"), "Import Connections…", self.import_connections)
@@ -688,6 +700,49 @@ class MainWindow(QMainWindow):
         item.takeChildren()
         self._add_placeholder(item)
         item.setIcon(0, self.icons["connection_closed"])
+
+    # windows --------------------------------------------------------------
+    def new_window(self):
+        """Start another instance of the app, in its own process and window."""
+        package_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if not QProcess.startDetached(sys.executable, ["-m", "dbprofile"], package_parent)[0]:
+            QMessageBox.critical(self, "Error", "Could not open a new window.")
+
+    def _reload_connections(self):
+        """Bring the connection list in line with connections.json after another window saved it."""
+        if not os.path.exists(CONNECTIONS_FILE):
+            return
+        fresh = load_connections()
+        if [saved_form(c) for c in fresh] == [saved_form(c) for c in self.connections]:
+            return  # nothing changed (or it was this window's own save)
+        current = {c.id: c for c in self.connections}
+        fresh_ids = {c.id for c in fresh}
+        for cfg in [c for c in self.connections if c.id not in fresh_ids]:  # deleted elsewhere
+            top = self._top_item(cfg.id)
+            if self.objects.cfg is cfg:
+                self.objects.clear()
+            if top is not None:
+                self._forget_conn(top)
+                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(top))
+            ssh_tunnel.close(cfg.id)
+        connections = []
+        for index, cfg in enumerate(fresh):
+            old = current.get(cfg.id)
+            if old is None:  # added elsewhere
+                self._add_connection_item(cfg, index)
+            elif saved_form(old) == saved_form(cfg):
+                cfg = old  # unchanged: keep it, with any password typed in this window
+            else:  # edited elsewhere
+                top = self._top_item(cfg.id)
+                if self.objects.cfg is old:
+                    self.objects.clear()
+                if top is not None:
+                    self.disconnect(top)
+                    top.setText(0, cfg.name)
+                    top.setToolTip(0, cfg.address())
+                ssh_tunnel.close(cfg.id)
+            connections.append(cfg)
+        self.connections = connections
 
     # connections ----------------------------------------------------------
     def new_connection(self):

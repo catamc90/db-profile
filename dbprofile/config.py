@@ -57,16 +57,19 @@ def load_connections() -> list[ConnectionConfig]:
     return [ConnectionConfig(**{k: v for k, v in d.items() if k in fields}) for d in data]
 
 
+def saved_form(c: ConnectionConfig) -> dict:
+    """The connection as it is written to disk: passwords the user chose not to save are left out."""
+    d = asdict(c)
+    if not c.save_password:
+        d["password"] = ""
+    if not c.ssh_save_password:
+        d["ssh_password"] = d["ssh_passphrase"] = ""
+    return d
+
+
 def save_connections(connections: list[ConnectionConfig]) -> None:
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    data = []
-    for c in connections:
-        d = asdict(c)
-        if not c.save_password:
-            d["password"] = ""
-        if not c.ssh_save_password:
-            d["ssh_password"] = d["ssh_passphrase"] = ""
-        data.append(d)
+    data = [saved_form(c) for c in connections]
     tmp = CONNECTIONS_FILE + ".tmp"
     # File may contain passwords: keep it readable by the owner only.
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
