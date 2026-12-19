@@ -27,11 +27,13 @@ QLabel { background: transparent; }
 QMenuBar { background: %(PANEL)s; border: none; padding: 1px 2px; }
 QMenuBar::item { background: transparent; padding: 4px 10px; border-radius: 3px; }
 QMenuBar::item:selected { background: %(HOVER)s; }
-QMenu { background: #ffffff; border: 1px solid #c8c8c8; padding: 4px 0; }
-QMenu::item { padding: 5px 26px 5px 22px; background: transparent; }
+QMenu { background: #ffffff; border: 1px solid #c8c8c8; padding: 5px; }
+QMenu::item { padding: 5px 28px 5px 20px; margin: 0; border-radius: 4px; background: transparent; }
 QMenu::item:selected { background: %(ACCENT)s; color: #ffffff; }
 QMenu::item:disabled { color: #a8a8a8; }
-QMenu::separator { height: 1px; background: #e6e6e6; margin: 4px 0; }
+QMenu::icon { padding-left: 10px; }
+QMenu::right-arrow { margin-right: 8px; }
+QMenu::separator { height: 1px; background: #e6e6e6; margin: 5px 8px; }
 
 /* tool bars */
 QToolBar { background: %(PANEL)s; border: none; border-bottom: 1px solid %(BORDER)s; padding: 3px 6px; spacing: 2px; }
