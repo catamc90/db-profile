@@ -2,7 +2,7 @@ import dataclasses
 import uuid
 
 from PyQt6.QtCore import QSettings, QSize, Qt
-from PyQt6.QtGui import QAction, QKeySequence
+from PyQt6.QtGui import QAction, QGuiApplication, QKeySequence
 from PyQt6.QtWidgets import (
     QCheckBox, QInputDialog, QLineEdit, QMainWindow, QMenu, QMessageBox, QSplitter, QTabWidget, QTreeWidget,
     QTreeWidgetItem,
@@ -246,6 +246,8 @@ class MainWindow(QMainWindow):
                 menu.addAction("Structure", lambda: self.open_table(item, page=1))
                 menu.addAction("Show DDL", lambda: self.open_table(item, page=2))
                 menu.addAction("New Query", lambda: self.new_query(item))
+                menu.addAction("Copy Table Name",
+                               lambda: QGuiApplication.clipboard().setText(item.data(0, ROLE)["table"]))
                 menu.addSeparator()
                 info = item.data(0, ROLE)
                 cfg = self._cfg(item)[0]

@@ -1,6 +1,6 @@
 """Navicat-style object list for the selected database: tables/views, functions/procedures or saved queries."""
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QMenu, QSizePolicy, QStackedWidget, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
@@ -241,6 +241,12 @@ class ObjectsTab(QWidget):
     def _selected(self):
         return [(it.text(0), it.data(0, TYPE_ROLE)) for it in self.list.selectedItems() if not it.isHidden()]
 
+    def _copy_names(self):
+        """Copy the selected objects' names, one per line, in list order."""
+        items = [it for it in self.list.selectedItems() if not it.isHidden()]
+        items.sort(key=self.list.indexOfTopLevelItem)
+        QGuiApplication.clipboard().setText("\n".join(it.text(0) for it in items))
+
     def _open_selected(self, *_):
         selected = self._selected()
         if self.mode == "routines":
@@ -309,6 +315,7 @@ class ObjectsTab(QWidget):
             menu.addAction("Show DDL", lambda: self._emit_open(2))
             menu.addSeparator()
             menu.addAction(icons.icon("new_query"), "New Query", self.new_query_requested.emit)
+            menu.addAction("Copy Table Name" if n == 1 else f"Copy {n} Table Names", self._copy_names)
             menu.addSeparator()
             menu.addAction(icons.icon("import"), "Import Wizard…", self._emit_import)
             menu.addAction(icons.icon("export"), "Export Wizard…",
