@@ -11,6 +11,8 @@ SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 TYPE_ROLE = Qt.ItemDataRole.UserRole
 ROUTINE = "ROUTINE"  # kind used for functions + procedures
 QUERY = "QUERY"  # kind used for saved queries
+DATABASES = "DATABASES"  # kind used for a connection's list of databases
+DATABASE_COLUMNS = ["Name", "Tables", "Data Size", "Index Size", "Character Set", "Collation"]
 TABLE_COLUMNS = ["Name", "Type", "Rows", "Engine", "Data Size", "Index Size", "Updated", "Collation", "Comment"]
 QUERY_COLUMNS = ["Name", "Modified", "Size"]
 ROUTINE_COLUMNS = ["Name", "Type", "Returns", "Deterministic", "Security", "Definer", "Created", "Modified", "Comment"]
@@ -49,6 +51,7 @@ class ObjectsTab(QWidget):
     drop_requested = pyqtSignal(list)
     import_requested = pyqtSignal(str)  # preselected table ("" = none)
     export_requested = pyqtSignal(list)  # preselected table names
+    open_database_requested = pyqtSignal(str)  # database name, from the connection's database list
 
     def __init__(self, type_icons, parent=None):
         super().__init__(parent)
@@ -56,7 +59,7 @@ class ObjectsTab(QWidget):
         self.cfg = None
         self.database = None
         self.conn = None
-        self.kind = None  # None = tables + views, "BASE TABLE", "VIEW", ROUTINE or QUERY
+        self.kind = None  # None = tables + views, "BASE TABLE", "VIEW", ROUTINE, QUERY or DATABASES
         self.loaded_mode = None
 
         welcome = QLabel(
@@ -124,7 +127,19 @@ class ObjectsTab(QWidget):
 
     @property
     def mode(self):
-        return {ROUTINE: "routines", QUERY: "queries"}.get(self.kind, "tables")
+        return {ROUTINE: "routines", QUERY: "queries", DATABASES: "databases"}.get(self.kind, "tables")
+
+    def show_connection(self, cfg, conn):
+        """List all databases of a connection."""
+        if self.cfg is not cfg or self.database is not None or self.loaded_mode != "databases":
+            if self.cfg is not cfg or self.database is not None:
+                self.filter.clear()
+            self.cfg, self.database, self.conn = cfg, None, conn
+            self.kind = DATABASES
+            self.reload()
+        else:
+            self.conn = conn
+            self._apply_filter()
 
     def show_database(self, cfg, database, conn, select_name=None):
         if (self.cfg, self.database) != (cfg, database) or self.loaded_mode != self.mode:
@@ -145,10 +160,14 @@ class ObjectsTab(QWidget):
     def clear(self):
         self.cfg = self.database = self.conn = None
         self.loaded_mode = None
+        if self.kind == DATABASES:
+            self.kind = None
         self.list.clear()
         self.stack.setCurrentIndex(0)
 
     def set_kind(self, kind):
+        if self.mode == "databases":
+            return  # a connection's database list has no object kinds
         self.kind = kind
         if self.database and self.loaded_mode != self.mode:
             self.reload()
@@ -157,11 +176,13 @@ class ObjectsTab(QWidget):
 
     # loading ------------------------------------------------------------
     def reload(self):
-        if not self.database:
+        if not self.database and not (self.mode == "databases" and self.conn):
             return
         self.list.setSortingEnabled(False)
         self.list.clear()
-        if self.mode == "routines":
+        if self.mode == "databases":
+            self._load_databases()
+        elif self.mode == "routines":
             self._load_routines()
         elif self.mode == "queries":
             self._load_queries()
@@ -201,6 +222,29 @@ class ObjectsTab(QWidget):
                 it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.list.addTopLevelItem(it)
 
+    def _load_databases(self):
+        self.list.setColumnCount(len(DATABASE_COLUMNS))
+        self.list.setHeaderLabels(DATABASE_COLUMNS)
+        rs = db.execute(
+            self.conn,
+            "SELECT s.SCHEMA_NAME, COUNT(t.TABLE_NAME), SUM(t.DATA_LENGTH), SUM(t.INDEX_LENGTH), "
+            "s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME "
+            "FROM information_schema.SCHEMATA s "
+            "LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME "
+            "GROUP BY s.SCHEMA_NAME, s.DEFAULT_CHARACTER_SET_NAME, s.DEFAULT_COLLATION_NAME",
+        )
+        for name, tables, data_len, index_len, charset, collation in rs.rows:
+            data_len = None if data_len is None else int(data_len)
+            index_len = None if index_len is None else int(index_len)
+            it = _Item([name, f"{tables:,}", human_size(data_len), human_size(index_len),
+                        charset or "", collation or ""])
+            it.setIcon(0, self.icons["database"])
+            it.setData(0, TYPE_ROLE, "DATABASE")
+            for col, raw in ((1, tables), (2, data_len), (3, index_len)):
+                it.setData(col, SORT_ROLE, raw)
+                it.setTextAlignment(col, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.list.addTopLevelItem(it)
+
     def _load_routines(self):
         self.list.setColumnCount(len(ROUTINE_COLUMNS))
         self.list.setHeaderLabels(ROUTINE_COLUMNS)
@@ -233,9 +277,12 @@ class ObjectsTab(QWidget):
             hide = (bool(text) and text not in it.text(0).lower()) or wrong_kind
             it.setHidden(hide)
             shown += not hide
-        what = {None: "object", "BASE TABLE": "table", "VIEW": "view", ROUTINE: "function", QUERY: "query"}[self.kind]
+        what = {None: "object", "BASE TABLE": "table", "VIEW": "view", ROUTINE: "function", QUERY: "query",
+                DATABASES: "database"}[self.kind]
         plural = "queries" if what == "query" else what + "s"
-        if self.database:
+        if self.mode == "databases" and self.cfg:
+            self.title.setText(f"{self.cfg.name} — {shown} {what if shown == 1 else plural}")
+        elif self.database:
             self.title.setText(f"{self.database} — {shown} {what if shown == 1 else plural}")
 
     def _selected(self):
@@ -249,7 +296,10 @@ class ObjectsTab(QWidget):
 
     def _open_selected(self, *_):
         selected = self._selected()
-        if self.mode == "routines":
+        if self.mode == "databases":
+            if len(selected) == 1:
+                self.open_database_requested.emit(selected[0][0])
+        elif self.mode == "routines":
             if selected:
                 self.open_routine_requested.emit(selected)
         elif self.mode == "queries":
@@ -270,13 +320,16 @@ class ObjectsTab(QWidget):
     def _update_toolbar(self):
         mode = self.mode
         tables = mode == "tables"
-        self.a_open.setText({"routines": "Design Function", "queries": "Open Query"}.get(mode, "Open Table"))
-        self.a_open.setIcon(icons.icon({"routines": "design_function", "queries": "query"}.get(mode, "open_table")))
+        self.a_open.setText({"routines": "Design Function", "queries": "Open Query",
+                             "databases": "Open Database"}.get(mode, "Open Table"))
+        self.a_open.setIcon(icons.icon({"routines": "design_function", "queries": "query",
+                                        "databases": "database"}.get(mode, "open_table")))
         self.a_design.setVisible(tables)
         self.a_new_routine.setVisible(mode == "routines")
         self.a_import.setVisible(tables)
         self.a_export.setVisible(tables)
-        self.a_drop.setText({"routines": "Delete Function", "queries": "Delete Query"}.get(mode, "Delete Table"))
+        self.a_drop.setText({"routines": "Delete Function", "queries": "Delete Query",
+                             "databases": "Drop Database"}.get(mode, "Delete Table"))
         self.a_drop.setIcon(icons.icon({"routines": "drop_function", "queries": "drop_query"}.get(mode, "drop_table")))
 
     def _update_actions(self):
@@ -287,7 +340,14 @@ class ObjectsTab(QWidget):
     def _menu(self, pos):
         menu = QMenu(self)
         n = len(self._selected()) if self.list.itemAt(pos) else 0
-        if self.mode == "queries":
+        if self.mode == "databases":
+            if n != 1:
+                return
+            menu.addAction(icons.icon("database"), "Open Database", self._open_selected)
+            menu.addAction("Copy Database Name", self._copy_names)
+            menu.addSeparator()
+            menu.addAction("Drop Database…", lambda: self.drop_requested.emit(self._selected()))
+        elif self.mode == "queries":
             if n:
                 menu.addAction(icons.icon("query"), "Open Query" if n == 1 else f"Open {n} Queries",
                                self._open_selected)

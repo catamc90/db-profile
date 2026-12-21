@@ -80,6 +80,7 @@ class MainWindow(QMainWindow):
             lambda name: self.rename_query(self.objects.cfg, self.objects.database, name))
         self.objects.new_routine_requested.connect(
             lambda: self.new_routine(self.objects.cfg, self.objects.database))
+        self.objects.open_database_requested.connect(self._open_database_from_objects)
         self.tabs.addTab(self.objects, icons.icon("objects"), "Objects")
         # The Objects tab is permanent: no close button.
         self.tabs.tabBar().setTabButton(0, self.tabs.tabBar().ButtonPosition.RightSide, None)
@@ -363,6 +364,8 @@ class MainWindow(QMainWindow):
                 self._add_placeholder(child)
                 item.addChild(child)
             item.setIcon(0, self.icons[CONNECTION])
+            if self.tree.currentItem() is item:
+                self._show_connection(item)
             return
 
         database = info["db"]
@@ -414,6 +417,9 @@ class MainWindow(QMainWindow):
             return
         info = item.data(0, ROLE)
         kind = info["kind"]
+        if kind == CONNECTION:
+            self._show_connection(item)
+            return
         if kind not in (DATABASE, GROUP, TABLE, ROUTINE_ITEM, QUERY_ITEM):
             return
         cfg, _ = self._cfg(item)
@@ -429,6 +435,28 @@ class MainWindow(QMainWindow):
             return
         if kind in (DATABASE, GROUP):
             self.tabs.setCurrentWidget(self.objects)
+
+    def _show_connection(self, item):
+        """List the databases of a selected (open) connection in the Objects tab, with its search box."""
+        cfg, _ = self._cfg(item)
+        conn = self.open_conns.get(cfg.id)
+        if conn is None:
+            return
+        try:
+            self.objects.show_connection(cfg, conn)
+        except Exception as e:  # noqa: BLE001
+            self._status(f"Error: {e}")
+            return
+        self.tabs.setCurrentWidget(self.objects)
+
+    def _open_database_from_objects(self, database):
+        """Double-click on a database in a connection's list: open it in the tree and list its objects."""
+        item = self._db_item(self.objects.cfg, database)
+        if item is None:
+            return
+        self.tree.setCurrentItem(item)
+        item.setExpanded(True)
+        self.tree.scrollToItem(item)
 
     def show_objects(self, kind):
         """Main toolbar Table/View buttons: list that kind of object in the Objects tab."""
@@ -447,6 +475,12 @@ class MainWindow(QMainWindow):
     def drop_objects(self, objects, cfg=None, database=None):
         """Drop tables, views, functions or procedures given as [(name, type), ...]."""
         cfg, database = cfg or self.objects.cfg, database or self.objects.database
+        if self.objects.mode == "databases":
+            if len(objects) == 1:
+                item = self._db_item(cfg, objects[0][0])
+                if item is not None:
+                    self.drop_database(item)
+            return
         queries = [name for name, otype in objects if otype == QUERY]
         if queries:
             self.delete_queries(cfg, database, queries)
@@ -645,6 +679,11 @@ class MainWindow(QMainWindow):
         widget = self.tabs.currentWidget()
         if isinstance(widget, TableTab):
             widget.load_data()
+        elif widget is self.objects and self.objects.mode == "databases" and self.objects.cfg:
+            top = self._top_item(self.objects.cfg.id)
+            if top is not None:
+                self.refresh(top)
+            self.objects.reload()
         elif widget is self.objects and self.objects.database:
             item = self._db_item(self.objects.cfg, self.objects.database)
             if item is not None:
@@ -1044,7 +1083,7 @@ class MainWindow(QMainWindow):
             return False
         self._status(f"OK: {sql}")
         self.refresh(refresh_item)
-        if self.objects.database:
+        if self.objects.database or self.objects.mode == "databases":
             try:
                 self.objects.reload()
             except Exception:  # noqa: BLE001 - e.g. the shown database was just dropped
